@@ -1,0 +1,279 @@
+"""VPS Guard service. Only nftables metadata and NIC counters are sampled."""
+import collections
+import contextlib
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import socket
+import sqlite3
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+import firewall as fw
+
+CONFIG = Path("/etc/vpsguard/config.json")
+STATE = Path("/var/lib/vpsguard")
+DEFAULT = dict(enabled=True, threshold=2.0, host_threshold=10.0, duration=60,
+               allow=[], token="", chat="", name=socket.gethostname())
+INTERVAL = 10
+
+
+def config():
+    return json.loads(CONFIG.read_text(encoding="utf8"))
+
+
+def save(c):
+    tmp = CONFIG.with_suffix(".tmp")
+    with tmp.open("w", encoding="utf8") as f:
+        os.chmod(tmp, 0o600)
+        json.dump(c, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(CONFIG)
+
+
+def database():
+    db = sqlite3.connect(STATE / "guard.sqlite", timeout=15)
+    db.executescript("""
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS daily(day TEXT PRIMARY KEY, rx INTEGER, tx INTEGER);
+        CREATE TABLE IF NOT EXISTS live(id INTEGER PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS bans(ip TEXT PRIMARY KEY, until INTEGER);
+        CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, ts INTEGER, msg TEXT);
+        CREATE TABLE IF NOT EXISTS pending(id INTEGER PRIMARY KEY AUTOINCREMENT,
+            msg TEXT, next INTEGER, tries INTEGER);
+    """)
+    return db
+
+
+@contextlib.contextmanager
+def locked(db):
+    # Serialize CLI mutations with sample processing and firewall maintenance.
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        yield config()
+
+
+def send(c, msg):
+    if not c["token"]:
+        return False
+    body = urllib.parse.urlencode({"chat_id": c["chat"], "text": msg[:3900]}).encode()
+    try:
+        url = "https://api.telegram.org/bot" + c["token"] + "/sendMessage"
+        with urllib.request.urlopen(url, data=body, timeout=6) as resp:
+            return json.load(resp).get("ok") is True
+    except Exception:
+        # A URL exception can include the bot token.
+        return False
+
+
+def event(db, c, msg):
+    now = int(time.time())
+    print(msg, flush=True)
+    db.execute("INSERT INTO events(ts,msg) VALUES(?,?)", (now, msg))
+    db.execute("DELETE FROM events WHERE id <= (SELECT max(id)-3000 FROM events)")
+    if c["token"]:
+        text = f"VPS Guard | {c['name']}\n{time.strftime('%Y-%m-%d %H:%M:%S %Z')}\n{msg}"
+        db.execute("INSERT INTO pending(msg,next,tries) VALUES(?,?,0)", (text, now))
+        db.execute("DELETE FROM pending WHERE id <= (SELECT max(id)-200 FROM pending)")
+
+
+def deliver(db):
+    now = int(time.time())
+    row = db.execute("SELECT id,msg,tries FROM pending WHERE next<=? ORDER BY id LIMIT 1",
+                     (now,)).fetchone()
+    if row:
+        key, message, tries = row
+        ok = send(config(), message)
+        with db:
+            if ok or tries >= 7:
+                db.execute("DELETE FROM pending WHERE id=?", (key,))
+            else:
+                db.execute("UPDATE pending SET next=?,tries=tries+1 WHERE id=?",
+                           (now + min(15 * 2**tries, 900), key))
+        if not ok:
+            print(f"Telegram 发送失败，尝试次数 {tries+1}/8", flush=True)
+
+
+def notifier():
+    with contextlib.closing(database()) as db:
+        while True:
+            try:
+                deliver(db)
+            except (OSError, ValueError, sqlite3.Error):
+                print("通知服务读取失败，将重试", flush=True)
+            time.sleep(2)
+
+
+def stamp(ts):
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+
+
+def ban(db, c, ip, reason):
+    ip = str(fw.addr(ip))
+    if fw.protected(ip, c["allow"]):
+        raise ValueError("该地址在保护范围内")
+    if db.execute("SELECT 1 FROM bans WHERE ip=?", (ip,)).fetchone():
+        raise ValueError("地址已封禁")
+    seconds = int(c["duration"] * 60)
+    until = int(time.time()) + seconds
+    db.execute("INSERT INTO bans VALUES(?,?)", (ip, until))
+    fw.apply(fw.entry(ip, seconds))
+    event(db, c, f"⛔ {reason}\n来源 {ip} | 仅限受保护 TCP 端口 {c['ports']}\n"
+                 f"封禁 {c['duration']} 分钟，预计解封 {stamp(until)}")
+
+
+def release(db, c, ip, why):
+    if not db.execute("SELECT 1 FROM bans WHERE ip=?", (ip,)).fetchone():
+        raise ValueError("地址未封禁")
+    fw.unban(ip)
+    db.execute("DELETE FROM bans WHERE ip=?", (ip,))
+    event(db, c, f"✅ {why} {ip}")
+
+
+def expire(db, c):
+    for ip, in db.execute("SELECT ip FROM bans WHERE until<=?", (time.time(),)).fetchall():
+        release(db, c, ip, "到期解封")
+
+
+def total(interface):
+    base = Path("/sys/class/net") / interface / "statistics"
+    return tuple(int((base / f"{d}_bytes").read_text()) for d in ("rx", "tx"))
+
+
+def record(db, rx, tx, today=None):
+    today = today or dt.date.today()
+    db.execute("""INSERT INTO daily VALUES(?,?,?) ON CONFLICT(day)
+                  DO UPDATE SET rx=rx+excluded.rx,tx=tx+excluded.tx""",
+               (today.isoformat(), rx, tx))
+    db.execute("DELETE FROM daily WHERE day<?", ((today-dt.timedelta(days=29)).isoformat(),))
+
+
+def mbps(amount, seconds):
+    return 8 * amount / seconds / 1_000_000
+
+
+def rank(flows, seconds, n=12):
+    return [[*key, round(mbps(amount, seconds), 4)]
+            for key, amount in collections.Counter(flows).most_common(n) if amount > 0]
+
+
+def display(rows):
+    return "\n".join(f"{'连入' if d=='original' else '回包'} {ip} {port}/{proto} {speed:.3f} Mbps"
+                     for d, proto, ip, port, speed in rows)
+
+
+def delta(previous, current):
+    return {k: v - previous.get(k, 0) if v >= previous.get(k, 0) else v
+            for k, v in current.items()}
+
+
+class Policy:
+    def __init__(self):
+        self.streak = {}
+        self.busy = 0
+        self.warned = {}
+
+    def notify(self, db, c, key, msg):
+        now = time.monotonic()
+        if now - self.warned.get(key, -1000) >= 900:
+            event(db, c, msg)
+            self.warned[key] = now
+
+    def minute(self, db, c, rx, flows, seconds=60):
+        now = time.monotonic()
+        self.warned = {k: t for k, t in self.warned.items() if now-t < 900}
+        speed = mbps(rx, seconds)
+        self.busy = self.busy+1 if speed >= c["host_threshold"] else 0
+        if self.busy >= 3:
+            self.notify(db, c, "host", f"⚠️ 整机入站连续 {self.busy} 分钟超标，"
+                        f"最近一分钟 {speed:.2f} Mbps\n" + (display(rank(flows, seconds, 5)) or "无可归因来源"))
+        peers = collections.Counter()
+        banned = {r[0] for r in db.execute("SELECT ip FROM bans")}
+        for (direction, proto, ip, port), amount in flows.items():
+            if direction == "original" and proto == "tcp" and port in c["ports"]:
+                peers[ip] += amount
+        new = {}
+        for ip, amount in peers.items():
+            rate = mbps(amount, seconds)
+            if rate < c["threshold"] or ip in banned or fw.protected(ip, c["allow"]):
+                continue
+            count, volume, elapsed = self.streak.get(ip, (0, 0, 0))
+            count, volume, elapsed = count+1, volume+amount, elapsed+seconds
+            detail = (f"连续 {count} 分钟，平均 {mbps(volume,elapsed):.2f} Mbps，"
+                      f"累计 {volume/1e6:.2f} MB")
+            if count >= 5 and c["enabled"]:
+                ban(db, c, ip, f"已自动阻断 | {detail}")
+            else:
+                new[ip] = (count, volume, elapsed)
+                if count >= 3:
+                    self.notify(db, c, ip, f"⚠️ 来源 {ip} 代理入站预警\n{detail}\n"
+                                f"TCP {c['ports']}，自动防护{'开' if c['enabled'] else '关'}")
+        self.streak = new
+
+
+class Sampler:
+    def __init__(self, c):
+        self.reset(c)
+        self.prev = fw.snapshot()
+        self.nic = total(c["interface"])
+        self.last = time.monotonic()
+
+    def reset(self, c):
+        self.policy = Policy()
+        self.settings = c
+        self.window = collections.Counter()
+        self.rx = self.seconds = self.samples = 0
+
+    def sample(self, db, c):
+        current = fw.snapshot()
+        nic = total(c["interface"])
+        now = time.monotonic()
+        seconds = now - self.last
+        flows = delta(self.prev, current)
+        rx, tx = (max(0, a-b) for a, b in zip(nic, self.nic))
+        missed = not (8 <= seconds <= 12) or any(a < b for a, b in zip(nic, self.nic))
+        self.prev, self.nic, self.last = current, nic, now
+        record(db, rx, tx)
+        live = dict(ts=time.time(), rx=mbps(rx, seconds), tx=mbps(tx, seconds),
+                    top=rank(flows, seconds), entries=len(current))
+        db.execute("INSERT OR REPLACE INTO live VALUES(1,?)", (json.dumps(live),))
+        expire(db, c)
+        if missed or c != self.settings:
+            self.reset(c)
+            return
+        self.rx += rx
+        self.window.update({key: amount for key, amount in flows.items() if amount})
+        self.seconds += seconds
+        self.samples += 1
+        if self.samples == 6:
+            self.policy.minute(db, c, self.rx, self.window, self.seconds)
+            self.window.clear()
+            self.rx = self.seconds = self.samples = 0
+
+
+def ready():
+    target = os.environ.get("NOTIFY_SOCKET")
+    if target:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.sendto(b"READY=1", "\0"+target[1:] if target.startswith("@") else target)
+
+
+def daemon():
+    with contextlib.closing(database()) as db:
+        with locked(db) as c:
+            fw.setup(c, db.execute("SELECT ip,until FROM bans").fetchall())
+            sampler = Sampler(c)
+        threading.Thread(target=notifier, daemon=True).start()
+        ready()
+        deadline = time.monotonic()
+        while True:
+            deadline += INTERVAL
+            time.sleep(max(0, deadline - time.monotonic()))
+            with locked(db) as c:
+                sampler.sample(db, c)
+            if time.monotonic() - deadline > INTERVAL:
+                deadline = time.monotonic()

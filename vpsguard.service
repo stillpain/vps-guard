@@ -1,0 +1,31 @@
+[Unit]
+Description=VPS Guard traffic monitor
+After=network-online.target nftables.service ufw.service
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=notify
+ExecStartPre=/usr/bin/python3 -Es /opt/vpsguard/vpsguard.py preflight
+ExecStart=/usr/bin/python3 -Es /opt/vpsguard/vpsguard.py daemon
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=45
+UMask=0077
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUTF8=1
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+Environment=LC_ALL=C.UTF-8
+ProtectSystem=strict
+ReadWritePaths=/var/lib/vpsguard
+ProtectHome=true
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+
+[Install]
+WantedBy=multi-user.target

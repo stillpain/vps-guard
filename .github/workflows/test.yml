@@ -1,0 +1,48 @@
+name: Ubuntu integration
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          python3 -m unittest discover -s tests -v
+          sha256sum -c SHA256SUMS
+          bash -n install.sh
+          python3 package.py
+          bash -n dist/vps-guard-*.sh
+          if ! command -v nft; then sudo apt-get update && sudo apt-get install -y nftables; fi
+          nft --version
+          sudo unshare --net bash tests/network.sh
+          bash tests/install.sh
+      - if: failure()
+        run: sudo journalctl -u vpsguard -n 60 --no-pager
+  release:
+    if: github.ref == 'refs/heads/main' && github.repository == 'stillpain/vps-guard'
+    needs: test
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          python3 package.py
+          version=$(sed -n 's/^version=//p' install.sh)
+          if ! gh release view "$version" >/dev/null 2>&1; then
+            gh release create "$version" --target "$GITHUB_SHA" --title "VPS Guard $version" \
+              --notes "Ubuntu 22.04 / 24.04 · 监控、Telegram 报警、IPv4/IPv6 临时阻断。安装方法见 README。" \
+              install.sh SHA256SUMS dist/*
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
