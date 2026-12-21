@@ -12,12 +12,14 @@ test
 n
 EOF
 sudo systemctl is-active vpsguard
+sudo env GITHUB_ACTIONS=true bash tests/fleet.sh
 sudo test "$(sudo stat -c %a /etc/vpsguard/config.json)" = 600
 sudo vpsguard ban 192.0.2.123
 sudo vpsguard ban 2001:db8::1
 sudo systemctl restart vpsguard
 sudo nft list set inet vpsguard ban4 | grep -F 192.0.2.123
 sudo bash install.sh --local
+sudo systemctl is-active vpsguard-bot
 sudo nft list set inet vpsguard ban6 | grep -F 2001:db8::1
 sudo vpsguard unban 2001:db8::1
 sudo vpsguard disable

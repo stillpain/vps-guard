@@ -2,7 +2,9 @@
 set -Eeuo pipefail
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8 PYTHONUTF8=1
-version=v1.0.0
+version=v1.1.0
+botunit=/etc/systemd/system/vpsguard-bot.service
+botactive=0
 base="https://raw.githubusercontent.com/stillpain/vps-guard/$version"
 app=/opt/vpsguard
 unit=/etc/systemd/system/vpsguard.service
@@ -17,6 +19,10 @@ mode=${1:-}
 case "$mode" in
   --uninstall)
     [[ -f $app/.owned ]] || fail "未检测到 VPS Guard 安装标志"
+    if [[ -f $app/vpsguard-bot.service ]]; then
+        systemctl disable --now vpsguard-bot.service
+        rm -f -- "$botunit"
+    fi
     systemctl disable --now vpsguard.service
     /usr/bin/python3 -Es "$app/vpsguard.py" remove-table
     rm -f -- "$cli" "$unit"
@@ -30,10 +36,14 @@ esac
 . /etc/os-release
 [[ $ID == ubuntu && ($VERSION_ID == 22.04 || $VERSION_ID == 24.04) ]] || fail "仅支持 Ubuntu 22.04 / 24.04"
 [[ -d /run/systemd/system ]] || fail "需要运行 systemd 的主机"
-for tool in python3 nft ip ss curl; do
+if [[ -e $botunit || -L $botunit ]]; then
+    [[ -f $app/.owned && -f $app/vpsguard-bot.service && ! -L $botunit ]] || fail "主控服务名冲突"
+    systemctl is-active --quiet vpsguard-bot.service && botactive=1
+fi
+for tool in python3 nft ip ss curl ssh ssh-keygen; do
     if ! command -v "$tool" >/dev/null; then
         apt-get update
-        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 nftables iproute2 curl ca-certificates
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 nftables iproute2 curl ca-certificates openssh-client
         break
     fi
 done
@@ -60,6 +70,7 @@ cleanup() {
     set +e
     if ((code != 0)); then
         if ((switching)); then
+            if ((botactive)); then systemctl stop vpsguard-bot; fi
             systemctl stop vpsguard.service
             if ((existing)); then
                 if [[ -d $work/old ]]; then
@@ -68,13 +79,15 @@ cleanup() {
                 fi
                 cp -p "$work/old-unit" "$unit"
                 cp -p "$work/old-cli" "$cli"
+                if [[ ! -f $app/vpsguard-bot.service ]]; then rm -f -- "$botunit"; else install -m644 "$app/vpsguard-bot.service" "$botunit"; fi
                 systemctl daemon-reload
+                if ((botactive)); then systemctl start vpsguard-bot; fi
                 if (( !enabled )); then systemctl disable vpsguard.service; fi
                 if ((active)); then systemctl reset-failed vpsguard.service; systemctl start vpsguard.service; fi
             else
                 systemctl disable vpsguard.service
                 if [[ -f $app/vpsguard.py ]]; then /usr/bin/python3 -Es "$app/vpsguard.py" remove-table; fi
-                rm -f -- "$unit" "$cli"
+                rm -f -- "$unit" "$cli" "$botunit"
                 rm -rf -- "$app"
                 systemctl daemon-reload
             fi
@@ -88,7 +101,7 @@ cleanup() {
 trap cleanup EXIT
 src=$(cd -- "$(dirname -- "$0")" && pwd)
 echo "准备 VPS Guard $version"
-for f in SHA256SUMS install.sh vpsguard.py guard.py firewall.py vpsguard.service; do
+for f in SHA256SUMS install.sh vpsguard.py guard.py firewall.py vpsguard.service bot.py fleet.py vpsguard-bot.service; do
     if [[ $mode == --local ]]; then
         cp -- "$src/$f" "$stage/$f"
     else
@@ -97,11 +110,11 @@ for f in SHA256SUMS install.sh vpsguard.py guard.py firewall.py vpsguard.service
 done
 (
     cd "$stage"
-    for f in install.sh vpsguard.py guard.py firewall.py vpsguard.service; do
+    for f in install.sh vpsguard.py guard.py firewall.py vpsguard.service bot.py fleet.py vpsguard-bot.service; do
         hash=$(sha256sum "$f")
         grep -Fxq "$hash" SHA256SUMS || fail "$f SHA256 不匹配"
     done
-    python3 -Es -m py_compile guard.py vpsguard.py firewall.py
+    python3 -Es -m py_compile guard.py vpsguard.py firewall.py bot.py fleet.py
 )
 touch "$stage/.owned"
 if unshare --net true 2>/dev/null; then
@@ -122,12 +135,14 @@ else
 fi
 /usr/bin/python3 -Es "$stage/vpsguard.py" preflight
 switching=1
+if ((botactive)); then systemctl stop vpsguard-bot; fi
 if ((existing)); then
     systemctl stop vpsguard.service
     mv "$app" "$work/old"
 fi
 mv "$stage" "$app"
 install -m644 "$app/vpsguard.service" "$unit"
+install -m644 "$app/vpsguard-bot.service" "$botunit"
 printf '%s\n' '#!/bin/sh' 'export PATH=/usr/sbin:/usr/bin:/sbin:/bin PYTHONUTF8=1' \
     'exec /usr/bin/python3 -Es /opt/vpsguard/vpsguard.py "$@"' > "$work/cli"
 install -m755 "$work/cli" "$cli"
@@ -135,4 +150,5 @@ systemctl daemon-reload
 systemctl enable vpsguard.service
 systemctl restart vpsguard.service
 systemctl is-active --quiet vpsguard.service
+if ((botactive)); then systemctl restart vpsguard-bot; fi
 echo "安装完成。运行 sudo vpsguard 管理，sudo vpsguard disable 紧急解除全部封禁。"

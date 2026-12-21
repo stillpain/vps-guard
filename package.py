@@ -5,7 +5,8 @@ import re
 import sys
 
 ROOT = Path(__file__).resolve().parent
-FILES = ("install.sh", "vpsguard.py", "guard.py", "firewall.py", "vpsguard.service")
+FILES = ("install.sh", "vpsguard.py", "guard.py", "firewall.py", "vpsguard.service",
+         "bot.py", "fleet.py", "vpsguard-bot.service")
 
 
 def sha256(path):

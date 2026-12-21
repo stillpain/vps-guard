@@ -20,7 +20,7 @@ jobs:
           bash -n install.sh
           python3 package.py
           bash -n dist/vps-guard-*.sh
-          if ! command -v nft; then sudo apt-get update && sudo apt-get install -y nftables; fi
+          if ! command -v nft || ! test -x /usr/sbin/sshd; then sudo apt-get update && sudo apt-get install -y nftables openssh-server; fi
           nft --version
           sudo unshare --net bash tests/network.sh
           bash tests/install.sh
@@ -41,7 +41,7 @@ jobs:
           version=$(sed -n 's/^version=//p' install.sh)
           if ! gh release view "$version" >/dev/null 2>&1; then
             gh release create "$version" --target "$GITHUB_SHA" --title "VPS Guard $version" \
-              --notes "Ubuntu 22.04 / 24.04 · 监控、Telegram 报警、IPv4/IPv6 临时阻断。安装方法见 README。" \
+              --notes "Ubuntu 22.04 / 24.04 · Telegram 私聊管理、节点切换、批量操作和日报。主控配置与安全说明见 README。" \
               install.sh SHA256SUMS dist/*
           fi
         env:

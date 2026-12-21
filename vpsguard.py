@@ -272,7 +272,10 @@ def main():
     os.umask(0o077)
     os.environ["LC_ALL"] = "C.UTF-8"
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
-    if cmd == "setup":
+    if cmd in ("hub","bot","rpc","add","remove","nodes"):
+        import fleet
+        fleet.manage(cmd,sys.argv[2:])
+    elif cmd == "setup":
         wizard()
     elif cmd == "selftest":
         fw.selftest()

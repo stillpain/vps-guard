@@ -60,7 +60,11 @@ def locked(db):
 def send(c, msg):
     if not c["token"]:
         return False
-    body = urllib.parse.urlencode({"chat_id": c["chat"], "text": msg[:3900]}).encode()
+    params = {"chat_id": c["chat"], "text": msg[:3900]}
+    if (CONFIG.parent/"fleet_ed25519").exists() and c["chat"].isdigit():
+        from bot import alarm
+        params["reply_markup"] = json.dumps(alarm("local",msg))
+    body = urllib.parse.urlencode(params).encode()
     try:
         url = "https://api.telegram.org/bot" + c["token"] + "/sendMessage"
         with urllib.request.urlopen(url, data=body, timeout=6) as resp:

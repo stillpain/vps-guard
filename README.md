@@ -2,14 +2,41 @@
 
 在 Ubuntu 22.04 / 24.04 上监测公网网卡流量，为多人直连的 VLESS + REALITY TCP 端口提供 Telegram 报警和按来源 IP 临时封禁。无需修改 Xray 配置、提供 UUID 或开放管理端口。
 
+## v1.1.0 · 用 Telegram 管理单机或多台 VPS
+
+每台机器都要先安装 VPS Guard。已安装的机器可运行 `sudo vpsguard update`。**只选一台主控机**，建议选网络稳定、可以访问 Telegram 的机器。主控机自己也受监控，在菜单中名为 local。其余节点安装时选 n 跳过 Telegram，已配置的可运行 `sudo vpsguard telegram` 输入 n。不要在多台主控上使用同一个机器人，也不要给此机器人配置 webhook。
+
+### 单机或主控机
+
+1. 先用 `sudo vpsguard telegram` 配置机器人和你本人的正数 Telegram 私聊 ID，已收到测试消息的可跳过。确认 ID 属于自己。该 ID 是唯一管理员，请开启 Telegram 两步验证。
+2. 运行 `sudo vpsguard hub`。主控生成专用 Ed25519 密钥并启用开机启动，屏幕会显示一行带限制的公钥。单机使用无需复制。
+3. 私聊机器人发送 `/start`。使用按钮或命令 `/status`、`/daily`、`/top`、`/logs`、`/bans`、`/list` 和 `/services`。每天北京时间 09:00 后首次轮询发送全机报告，各节点流量日界按节点本地时区。主控仅向外访问 Telegram，无需开放管理端口。
+
+### 接入另一台 VPS
+
+要求节点已有允许 root 公钥登录的 OpenSSH 服务。如果服务商限制 root 登录，保留现有安全策略，可先单机使用。主控通过 SSH 访问节点，支持自定义端口。只在自己管理的可信节点间使用。
+
+1. 在节点安装相同版本，运行 `sudo cat /etc/ssh/ssh_host_ed25519_key.pub`，保存显示的主机公钥。
+2. 在节点用 `sudoedit /root/.ssh/authorized_keys` 在末尾新行加入主控 `sudo vpsguard hub` 输出的 **完整一行**，以 `restrict,command="/usr/local/bin/vpsguard rpc"` 开头。文件不存在可先运行 `sudo install -d -m 700 /root/.ssh`。不要覆盖已有密钥，勿省略限制或只粘贴裸公钥。该密钥只能调用固定的 VPS Guard 操作，不分配终端或转发端口。无需复制任何私钥。
+3. 回主控运行 `sudo vpsguard add hk1 你的节点地址 22`，换成实际地址和 SSH 端口。按提示粘贴第 1 步从节点控制台取得的主机公钥。验证成功后节点自动出现在菜单中。名称用小写字母开头，可含数字、下划线和短横线。重复这三步添加更多节点。
+4. `sudo vpsguard nodes` 列出节点。移除时先在节点删掉对应的受限公钥，再在主控运行 `sudo vpsguard remove hk1`。卸载主控或节点前同样要撤销公钥。主控专用私钥保存在 /etc/vpsguard，切勿外传。
+
+### 批量操作与安全
+
+- `/nodes` 切换单机，`/use hk1 hk2` 多选，`/use all` 全选（包含 local），`/use local` 返回主控。选择在当前主控进程内持续有效，重启回到 local。普通按钮作用于当前所选机器，报警里的来源按钮会切换至报警节点。
+- `/ban 192.0.2.10`、`/dayban 192.0.2.10`、`/unban 192.0.2.10`、`/allow 192.0.2.0/24`、`/unallow 192.0.2.0/24`，以及 `/limits 2 10 60`（单 IP Mbps、整机 Mbps、封禁分钟）。`/disable` 会解封全部并暂停防护，`/enable` 恢复。服务重启仅限 vpsguard、xray、sing-box、x-ui，例如 `/restart xray`。
+- 写操作显示目标并要求 90 秒内二次确认。最多并行操作 8 台，逐台返回结果，某台失败不会回滚其他机器。遇到超时先查询实际状态再重试。管理请求记入节点事件和主控日志。封禁会影响共享出口，重启代理会中断连接。
+- 节点报警约每分钟由主控取回，首次接入从当时最新事件开始，断线后仅补发最近一小时的事件。主控离线时节点本地防护照常运行。查错用 `sudo journalctl -u vpsguard-bot -n 50`。紧急关闭远程管理用 `sudo systemctl disable --now vpsguard-bot`，并在各节点撤销受限公钥。
+
+
 ## 安装
 
 需要 root、systemd、连接跟踪和可用的 nftables。受限的容器型 VPS 可能没有防火墙权限。先保留一个 SSH 会话，确认可从服务商控制台登录。网络依赖包括 Ubuntu 软件源和 Telegram Bot API。
 
-**单文件安装**　将发布包中的 `vps-guard-v1.0.0.sh` 和同名 `.sha256` 文件上传到 VPS 的同一目录，然后运行以下命令。此方式无需 VPS 访问 GitHub。
+**单文件安装**　将发布包中的 `vps-guard-v1.1.0.sh` 和同名 `.sha256` 文件上传到 VPS 的同一目录，然后运行以下命令。此方式无需 VPS 访问 GitHub。
 
 ```bash
-sha256sum -c vps-guard-v1.0.0.sh.sha256 && sudo bash vps-guard-v1.0.0.sh
+sha256sum -c vps-guard-v1.1.0.sh.sha256 && sudo bash vps-guard-v1.1.0.sh
 ```
 
 **在线安装**　仅在 [正式版本](https://github.com/stillpain/vps-guard/releases) 已发布后使用。安装器按版本标签下载源码并核对 SHA256。校验文件与代码来自同一仓库，建议先审阅安装脚本并核对可信渠道提供的摘要。
