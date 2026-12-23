@@ -200,6 +200,9 @@ def lifecycle(cmd):
 
 
 def cli(db, cmd, args):
+    if cmd == "heavy":
+        print(g.history(db,args[0] if args else ""))
+        return
     if cmd in ("status", "top"):
         status(db, cmd == "top")
     elif cmd == "watch":

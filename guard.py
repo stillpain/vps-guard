@@ -39,6 +39,7 @@ def database():
     db = sqlite3.connect(STATE / "guard.sqlite", timeout=15)
     db.executescript("""
         PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS incidents(id INTEGER PRIMARY KEY, ts INTEGER, report TEXT);
         CREATE TABLE IF NOT EXISTS daily(day TEXT PRIMARY KEY, rx INTEGER, tx INTEGER);
         CREATE TABLE IF NOT EXISTS live(id INTEGER PRIMARY KEY, value TEXT);
         CREATE TABLE IF NOT EXISTS bans(ip TEXT PRIMARY KEY, until INTEGER);
@@ -175,10 +176,94 @@ def delta(previous, current):
             for k, v in current.items()}
 
 
+class Traffic:
+    """Sum every observed byte before ranking. Bound memory under source churn."""
+    def __init__(self):
+        self.rx = self.elapsed = self.missing = 0
+        self.by_ip = {key:collections.Counter() for key in
+                      ("连入", "可封代理", "白名单代理", "其他连入", "回包")}
+        self.ports = collections.Counter()
+        self.kernel = collections.Counter()
+        self.saturated = False
+        self.ident = None
+
+    def add(self, c, rx, flows, seconds):
+        self.rx += rx
+        self.elapsed += seconds
+        sizes = collections.Counter()
+        for (direction, proto, ip, port), n in flows.items():
+            if not n:
+                continue
+            sizes[direction,proto,":" in ip] += 1
+            if direction == "reply":
+                group = "回包"
+            else:
+                self.ports[f"{port}/{proto}"] += n
+                if proto == "tcp" and port in c["ports"]:
+                    group = "白名单代理" if fw.protected(ip,c["allow"]) else "可封代理"
+                else:
+                    group = "其他连入"
+            for key in (["连入",group] if direction=="original" else [group]):
+                bucket = self.by_ip[key]
+                if len(bucket) >= 65536 and ip not in bucket:
+                    # Make room for later large senders even during address churn.
+                    self.saturated = True
+                    self.by_ip[key] = bucket = collections.Counter(dict(bucket.most_common(32768)))
+                bucket[ip] += n
+        self.saturated |= max(sizes.values(),default=0) >= fw.LIMIT
+        self.missing += rx - sum(flows.values())
+
+    def report(self, limit=5):
+        lines = [f"累计 {self.elapsed/60:.1f} 分钟 · 网卡 {self.rx/1e6:.2f} MB",
+                 f"网卡与已归因差额 {self.missing/1e6:.2f} MB（含丢弃及统计口径差异）"]
+        if self.saturated:
+            lines.append("⚠️ 计数可能已满，排行不完整")
+        if self.kernel:
+            labels={"ssh":"22/TCP","proxy":"代理","reply":"回包","drop":"其中已丢弃"}
+            lines.append("内核独立计数 "+" · ".join(f"{labels[k]} {n/1e6:.2f}MB"
+                       for k,n in self.kernel.items() if k in labels))
+        lines.append("连入端口 " + (" · ".join(f"{p} {n/1e6:.2f}MB"
+                     for p,n in self.ports.most_common(5)) or "无"))
+        for key,counts in self.by_ip.items():
+            if not counts:
+                continue
+            lines.append(f"【{key}】{len(counts)} IP · {sum(counts.values())/1e6:.2f} MB")
+            lines.extend(f"{ip}  {n/1e6:.2f} MB  {mbps(n,self.elapsed):.3f} Mbps"
+                         for ip,n in counts.most_common(limit))
+        if not self.by_ip["可封代理"]:
+            lines.append("未发现可封代理来源，封禁对 SSH、其他端口和回包无效")
+        return "\n".join(lines)
+
+    def persist(self, db):
+        now = int(time.time())
+        if self.ident is None:
+            self.ident = db.execute("INSERT INTO incidents(ts) VALUES(?)",
+                                    (int(now-self.elapsed),)).lastrowid
+            db.execute("DELETE FROM incidents WHERE id<=?", (self.ident-100,))
+        db.execute("UPDATE incidents SET report=? WHERE id=?",
+                   (f"统计至 {stamp(now)}\n"+self.report(20),self.ident))
+
+
+def history(db, which="", short=False):
+    if which=="list":
+        return "\n".join(f"#{i} {stamp(t)} {s.splitlines()[1]}" for i,t,s in
+                         db.execute("SELECT * FROM incidents ORDER BY id DESC LIMIT 15")) or "暂无异常记录"
+    row = (db.execute("SELECT * FROM incidents WHERE id=?",(int(which),)) if which else
+           db.execute("SELECT * FROM incidents ORDER BY id DESC LIMIT 1")).fetchone()
+    if not row:
+        return "暂无异常记录（整机连续三分钟超标后生成）"
+    i,t,report = row
+    if short:
+        sections = report.split("【")
+        report = "【".join([sections[0]]+["\n".join(x.splitlines()[:6])+"\n" for x in sections[1:]])
+    return f"异常 #{i} · 开始 {stamp(t)}\n{report}"
+
+
 class Policy:
     def __init__(self):
         self.streak = {}
         self.busy = 0
+        self.traffic = Traffic()
         self.warned = {}
 
     def notify(self, db, c, key, msg):
@@ -187,14 +272,22 @@ class Policy:
             event(db, c, msg)
             self.warned[key] = now
 
-    def minute(self, db, c, rx, flows, seconds=60):
+    def minute(self, db, c, rx, flows, seconds=60, totals=None):
         now = time.monotonic()
         self.warned = {k: t for k, t in self.warned.items() if now-t < 900}
         speed = mbps(rx, seconds)
         self.busy = self.busy+1 if speed >= c["host_threshold"] else 0
+        if self.busy:
+            self.traffic.kernel.update(totals or {})
+            self.traffic.add(c,rx,flows,seconds)
+        elif self.traffic.elapsed:
+            if self.traffic.ident:
+                event(db,c,f"整机入站回落至 {speed:.2f} Mbps，异常 #{self.traffic.ident} 已归档")
+            self.traffic = Traffic()
         if self.busy >= 3:
+            self.traffic.persist(db)
             self.notify(db, c, "host", f"⚠️ 整机入站连续 {self.busy} 分钟超标，"
-                        f"最近一分钟 {speed:.2f} Mbps\n" + (display(rank(flows, seconds, 5)) or "无可归因来源"))
+                        f"最近一分钟 {speed:.2f} Mbps · #{self.traffic.ident}\n" + self.traffic.report())
         peers = collections.Counter()
         banned = {r[0] for r in db.execute("SELECT ip FROM bans")}
         for (direction, proto, ip, port), amount in flows.items():
@@ -230,6 +323,7 @@ class Sampler:
         self.policy = Policy()
         self.settings = c
         self.window = collections.Counter()
+        self.kernel = collections.Counter()
         self.rx = self.seconds = self.samples = 0
 
     def sample(self, db, c):
@@ -238,6 +332,7 @@ class Sampler:
         now = time.monotonic()
         seconds = now - self.last
         flows = delta(self.prev, current)
+        self.kernel.update(delta(getattr(self.prev,"totals",{}),getattr(current,"totals",{})))
         rx, tx = (max(0, a-b) for a, b in zip(nic, self.nic))
         missed = not (8 <= seconds <= 12) or any(a < b for a, b in zip(nic, self.nic))
         self.prev, self.nic, self.last = current, nic, now
@@ -254,7 +349,8 @@ class Sampler:
         self.seconds += seconds
         self.samples += 1
         if self.samples == 6:
-            self.policy.minute(db, c, self.rx, self.window, self.seconds)
+            self.policy.minute(db, c, self.rx, self.window, self.seconds,self.kernel)
+            self.kernel.clear()
             self.window.clear()
             self.rx = self.seconds = self.samples = 0
 

@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8 PYTHONUTF8=1
-version=v1.1.0
+version=v1.2.0
 botunit=/etc/systemd/system/vpsguard-bot.service
 botactive=0
 base="https://raw.githubusercontent.com/stillpain/vps-guard/$version"

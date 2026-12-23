@@ -82,6 +82,28 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(self.bans(), [(B,)])
         self.assertIn("ban6", self.fw.call_args.args[0])
 
+    def test_incident_full_window(self):
+        self.minutes(1,{KEY:60*MB,("original","tcp",A,8443):40*MB},100*MB)
+        self.minutes(2,{("original","tcp",B,22):40*MB,("reply","tcp",B,443):50*MB},90*MB)
+        msg = self.events()[0][0]
+        self.assertLess(msg.index(A),msg.index(B))
+        self.assertIn("100.00 MB",msg)
+        self.assertIn("22/tcp 80.00MB",msg)
+        self.assertIn(A,msg.split("【可封代理】")[1].split("【")[0])
+        self.minutes(1,{},0)
+        self.assertIn("100.00 MB",g.history(self.db))
+        self.assertIn("#1",g.history(self.db,"list"))
+        self.minutes(3,{("original","tcp",B,22):80*MB},80*MB)
+        self.assertNotIn(A,g.history(self.db))
+        self.assertIn(A,g.history(self.db,"1"))
+        self.assertFalse(self.bans())
+
+    def test_incident_whitelist(self):
+        self.c["allow"]=[A]
+        self.minutes(5,{KEY:80*MB},80*MB)
+        self.assertIn("未发现可封代理",g.history(self.db))
+        self.assertFalse(self.bans())
+
     def test_allow_and_unblock(self):
         self.minutes(5)
         with patch.object(fw, "unban") as clear:

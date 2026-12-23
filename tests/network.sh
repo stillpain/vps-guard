@@ -49,6 +49,8 @@ for family,host,peer in [(socket.AF_INET,"192.0.2.1","192.0.2.2"),(socket.AF_INE
     assert p.wait()==0
     print(f.call("nft","-nn","list","table","inet","vpsguard"))
     data=f.snapshot()
+    assert data.totals["proxy"] >= 2048 and data.totals["drop"] > 0
+    assert data.totals["reply"] >= 1000
     assert data[("original","tcp",peer,1443)] >= 2048
     assert data[("reply","udp",peer,3456)] >= 1000
 f.clear()

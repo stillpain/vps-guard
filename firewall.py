@@ -38,6 +38,11 @@ def rules(interface, ports):
     lines = [f"add table inet {TABLE}",
              f"add chain inet {TABLE} {CHAIN} {{ type filter hook prerouting priority -151; policy accept; }}"]
     prefix = f'add rule inet {TABLE} {CHAIN} iifname "{interface}"'
+    # Independent of per-peer table capacity. Count even dropped packets here.
+    for label,match in [("ssh","ct direction original tcp dport 22"),
+                        ("proxy",f"ct direction original tcp dport {{ {ports} }}"),
+                        ("reply","ct direction reply")]:
+        lines.append(f'{prefix} {match} counter comment "vg_{label}"')
     for version, proto in [(4, "ip"), (6, "ip6")]:
         typ = f"ipv{version}_addr"
         lines.append(f"add set inet {TABLE} ban{version} {{ type {typ}; flags timeout; size {LIMIT}; }}")
@@ -121,8 +126,17 @@ def parse(output):
     return result
 
 
+class Snapshot(dict):
+    pass
+
+
 def snapshot():
-    return parse(call("nft", "-nn", "list", "table", "inet", TABLE))
+    output = call("nft", "-nn", "list", "table", "inet", TABLE)
+    result = Snapshot(parse(output))
+    result.totals = {name:int(n) for n,name in re.findall(
+        r'counter packets \d+ bytes (\d+) comment "vg_(\w+)"',output)}
+    result.totals["drop"] = sum(map(int,re.findall(r"counter packets \d+ bytes (\d+) drop",output)))
+    return result
 
 
 def selftest():

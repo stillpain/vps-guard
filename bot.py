@@ -11,6 +11,7 @@ import fleet as f
 import guard as g
 
 LABEL = dict(status="📊 实时监控",daily="📈 流量统计",top="🌍 来源排行",logs="📋 近期事件",
+             heavy="📥 异常累计来源",history="异常历史",
              bans="🚫 封禁记录",list="📃 白名单",services="⚙ 服务状态",report="🖥 系统报告",
              enable="开启防护",disable="暂停并全部解封",ban="立即封禁",unban="解封",dayban="封禁24小时",
              allow="加入白名单",unallow="移出白名单",limits="修改阈值",restart="重启服务")
@@ -51,6 +52,13 @@ def incoming(c, update):
 
 
 def alarm(name, msg):
+    if "【可封代理】" in msg:
+        rows=[]
+        for ip in re.findall(r"^([0-9a-fA-F:.]+)  [\d.]+ MB",msg.split("【可封代理】",1)[1].split("【")[0],re.M)[:3]:
+            if len(f"a:{name}:{ip}")<=64:
+                rows.append([button("处理代理来源 "+ip,f"a:{name}:{ip}")])
+        if rows:
+            return {"inline_keyboard":rows}
     m = re.search(r"来源 ([0-9a-fA-F.:]+)",msg)
     if m:
         try:

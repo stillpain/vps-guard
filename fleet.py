@@ -18,7 +18,7 @@ import guard as g
 ETC = g.CONFIG.parent
 NODES = ETC / "nodes.json"
 KEY = ETC / "fleet_ed25519"
-READ = {"status", "top", "daily", "logs", "bans", "list", "alerts", "services", "report"}
+READ = {"status", "top", "daily", "logs", "bans", "list", "alerts", "services", "report","heavy","history"}
 WRITE = {"enable", "disable", "ban", "dayban", "unban", "allow", "unallow", "limits", "restart"}
 UNITS = ("vpsguard", "xray", "sing-box", "x-ui")
 
@@ -76,6 +76,8 @@ def stats(db, today):
 
 
 def read(db, op, arg):
+    if op in ("heavy","history"):
+        return g.history(db,"list" if op=="history" else "",short=True)
     c = g.config()
     if op == "alerts":
         last = db.execute("SELECT COALESCE(MAX(id),0) FROM events").fetchone()[0]
