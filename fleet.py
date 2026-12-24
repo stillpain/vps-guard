@@ -14,11 +14,13 @@ import time
 
 import firewall as fw
 import guard as g
+import audit
 
 ETC = g.CONFIG.parent
 NODES = ETC / "nodes.json"
 KEY = ETC / "fleet_ed25519"
 READ = {"status", "top", "daily", "logs", "bans", "list", "alerts", "services", "report","heavy","history"}
+READ |= audit.COMMANDS
 WRITE = {"enable", "disable", "ban", "dayban", "unban", "allow", "unallow", "limits", "restart"}
 UNITS = ("vpsguard", "xray", "sing-box", "x-ui")
 
@@ -26,15 +28,18 @@ UNITS = ("vpsguard", "xray", "sing-box", "x-ui")
 def validate(op, arg):
     if op not in READ | WRITE or not isinstance(arg, str) or len(arg) > 100:
         raise ValueError("不支持的操作")
+    if op in audit.COMMANDS:
+        audit.period(op,arg)
+        return arg
     if op in {"ban", "dayban", "unban"}:
         return str(fw.addr(arg))
     if op in {"allow", "unallow"}:
         return str(ipaddress.ip_network(arg))
     if op == "limits":
-        a, b, minutes = arg.split()
-        if not (0 < float(a) <= 1e6 and 0 < float(b) <= 1e6 and 1 <= int(minutes) <= 10080):
+        b, minutes = arg.split()
+        if not (0 < float(b) <= 1e6 and 1 <= int(minutes) <= 10080):
             raise ValueError("阈值或时长无效")
-        return f"{float(a)} {float(b)} {int(minutes)}"
+        return f"{float(b)} {int(minutes)}"
     if op == "restart" and arg in UNITS:
         return arg
     if op == "alerts":
@@ -76,6 +81,8 @@ def stats(db, today):
 
 
 def read(db, op, arg):
+    if op in audit.COMMANDS:
+        return audit.report(db,op,arg)
     if op in ("heavy","history"):
         return g.history(db,"list" if op=="history" else "",short=True)
     c = g.config()
@@ -112,7 +119,7 @@ def read(db, op, arg):
         summary = summary.splitlines()[0]
     return (f"{c['name']} · {rates}\n{system()}\n{summary}\n"
             f"自动防护{'开' if c['enabled'] else '关'} · 封禁 {len(bans)} 个\n"
-            f"单 IP {c['threshold']} / 整机 {c['host_threshold']} Mbps · {c['duration']} 分钟\n"
+            f"自动 >100 MB/5分钟 封24h / 整机 {c['host_threshold']} Mbps · 手动 {c['duration']} 分钟\n"
             f"24h 事件 {count} · 新封禁 {blocked or 0}")
 
 
@@ -131,8 +138,8 @@ def execute(op, arg=""):
                 if op == "dayban":
                     g.ban(db, dict(c,duration=1440),arg,"手动封禁")
                 else:
-                    a,b,m = arg.split()
-                    c.update(threshold=float(a),host_threshold=float(b),duration=int(m))
+                    b,m = arg.split()
+                    c.update(host_threshold=float(b),duration=int(m))
                     g.save(c)
         else:
             vpsguard.changes(db,op,[arg])

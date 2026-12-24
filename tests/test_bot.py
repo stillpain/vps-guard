@@ -69,8 +69,8 @@ class BotTests(unittest.TestCase):
 
     def test_limits(self):
         self.msg("limits",True)
-        self.msg("3 12 45")
-        self.assertEqual(next(iter(self.p.pending.values()))[-1],"3.0 12.0 45")
+        self.msg("12 45")
+        self.assertEqual(next(iter(self.p.pending.values()))[-1],"12.0 45")
 
     def test_input(self):
         for op,arg in [("restart","sshd"),("limits","nan 1 1"),("shell","whoami"),("ban","xx"),

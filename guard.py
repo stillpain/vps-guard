@@ -13,6 +13,7 @@ import urllib.parse
 import urllib.request
 
 import firewall as fw
+import audit
 
 CONFIG = Path("/etc/vpsguard/config.json")
 STATE = Path("/var/lib/vpsguard")
@@ -37,6 +38,7 @@ def save(c):
 
 def database():
     db = sqlite3.connect(STATE / "guard.sqlite", timeout=15)
+    audit.schema(db)
     db.executescript("""
         PRAGMA journal_mode=WAL;
         CREATE TABLE IF NOT EXISTS incidents(id INTEGER PRIMARY KEY, ts INTEGER, report TEXT);
@@ -127,7 +129,7 @@ def ban(db, c, ip, reason):
     until = int(time.time()) + seconds
     db.execute("INSERT INTO bans VALUES(?,?)", (ip, until))
     fw.apply(fw.entry(ip, seconds))
-    event(db, c, f"⛔ {reason}\n来源 {ip} | 仅限受保护 TCP 端口 {c['ports']}\n"
+    event(db, c, f"⛔ {reason}\n来源 {ip} | 仅阻断非豁免 TCP/UDP 连入\n"
                  f"封禁 {c['duration']} 分钟，预计解封 {stamp(until)}")
 
 
@@ -181,7 +183,7 @@ class Traffic:
     def __init__(self):
         self.rx = self.elapsed = self.missing = 0
         self.by_ip = {key:collections.Counter() for key in
-                      ("连入", "可封代理", "白名单代理", "其他连入", "回包")}
+                      ("连入", "可封业务", "白名单连入", "豁免端口", "回包")}
         self.ports = collections.Counter()
         self.kernel = collections.Counter()
         self.saturated = False
@@ -199,10 +201,10 @@ class Traffic:
                 group = "回包"
             else:
                 self.ports[f"{port}/{proto}"] += n
-                if proto == "tcp" and port in c["ports"]:
-                    group = "白名单代理" if fw.protected(ip,c["allow"]) else "可封代理"
+                if not fw.exempt(c,proto,port):
+                    group = "白名单连入" if fw.protected(ip,c["allow"]) else "可封业务"
                 else:
-                    group = "其他连入"
+                    group = "豁免端口"
             for key in (["连入",group] if direction=="original" else [group]):
                 bucket = self.by_ip[key]
                 if len(bucket) >= 65536 and ip not in bucket:
@@ -230,8 +232,8 @@ class Traffic:
             lines.append(f"【{key}】{len(counts)} IP · {sum(counts.values())/1e6:.2f} MB")
             lines.extend(f"{ip}  {n/1e6:.2f} MB  {mbps(n,self.elapsed):.3f} Mbps"
                          for ip,n in counts.most_common(limit))
-        if not self.by_ip["可封代理"]:
-            lines.append("未发现可封代理来源，封禁对 SSH、其他端口和回包无效")
+        if not self.by_ip["可封业务"]:
+            lines.append("未发现可封业务来源，SSH、豁免端口与回包不封禁")
         return "\n".join(lines)
 
     def persist(self, db):
@@ -261,7 +263,7 @@ def history(db, which="", short=False):
 
 class Policy:
     def __init__(self):
-        self.streak = {}
+
         self.busy = 0
         self.traffic = Traffic()
         self.warned = {}
@@ -288,28 +290,6 @@ class Policy:
             self.traffic.persist(db)
             self.notify(db, c, "host", f"⚠️ 整机入站连续 {self.busy} 分钟超标，"
                         f"最近一分钟 {speed:.2f} Mbps · #{self.traffic.ident}\n" + self.traffic.report())
-        peers = collections.Counter()
-        banned = {r[0] for r in db.execute("SELECT ip FROM bans")}
-        for (direction, proto, ip, port), amount in flows.items():
-            if direction == "original" and proto == "tcp" and port in c["ports"]:
-                peers[ip] += amount
-        new = {}
-        for ip, amount in peers.items():
-            rate = mbps(amount, seconds)
-            if rate < c["threshold"] or ip in banned or fw.protected(ip, c["allow"]):
-                continue
-            count, volume, elapsed = self.streak.get(ip, (0, 0, 0))
-            count, volume, elapsed = count+1, volume+amount, elapsed+seconds
-            detail = (f"连续 {count} 分钟，平均 {mbps(volume,elapsed):.2f} Mbps，"
-                      f"累计 {volume/1e6:.2f} MB")
-            if count >= 5 and c["enabled"]:
-                ban(db, c, ip, f"已自动阻断 | {detail}")
-            else:
-                new[ip] = (count, volume, elapsed)
-                if count >= 3:
-                    self.notify(db, c, ip, f"⚠️ 来源 {ip} 代理入站预警\n{detail}\n"
-                                f"TCP {c['ports']}，自动防护{'开' if c['enabled'] else '关'}")
-        self.streak = new
 
 
 class Sampler:
@@ -321,29 +301,54 @@ class Sampler:
 
     def reset(self, c):
         self.policy = Policy()
+        self.rolling = audit.Window()
         self.settings = c
         self.window = collections.Counter()
         self.kernel = collections.Counter()
         self.rx = self.seconds = self.samples = 0
 
     def sample(self, db, c):
+        mapping = audit.sockets()
+        c = dict(c,bypass=audit.exemptions(c,mapping))
+        if c["bypass"] != self.settings.get("bypass"):
+            fw.apply("\n".join(fw.skip_rules(c["bypass"]))+"\n")
         current = fw.snapshot()
         nic = total(c["interface"])
         now = time.monotonic()
         seconds = now - self.last
         flows = delta(self.prev, current)
-        self.kernel.update(delta(getattr(self.prev,"totals",{}),getattr(current,"totals",{})))
+        totals = delta(getattr(self.prev,"totals",{}),getattr(current,"totals",{}))
+        self.kernel.update(totals)
         rx, tx = (max(0, a-b) for a, b in zip(nic, self.nic))
         missed = not (8 <= seconds <= 12) or any(a < b for a, b in zip(nic, self.nic))
         self.prev, self.nic, self.last = current, nic, now
         record(db, rx, tx)
+        rows=[]
+        amounts=collections.Counter()
+        for (direction,proto,ip,port),n in flows.items():
+            if n<=0:
+                continue
+            group=audit.category(c,direction,proto,ip,port)
+            app,pid=audit.owner(mapping,direction,proto,ip,port)
+            rows.append((group,ip,f"{port}/{proto}",app,pid,n))
+            if group=="业务":
+                amounts[ip]+=n
+        audit.record(db,rx,tx,totals.get("drop",0),rows)
         live = dict(ts=time.time(), rx=mbps(rx, seconds), tx=mbps(tx, seconds),
-                    top=rank(flows, seconds), entries=len(current))
+                    top=rank(flows, seconds), entries=len(current),bypass=c["bypass"])
         db.execute("INSERT OR REPLACE INTO live VALUES(1,?)", (json.dumps(live),))
         expire(db, c)
         if missed or c != self.settings:
             self.reset(c)
-            return
+            if missed:
+                return
+        if c["enabled"]:
+            for ip,amount in self.rolling.feed(now,amounts).items():
+                if not db.execute("SELECT 1 FROM bans WHERE ip=?",(ip,)).fetchone():
+                    peak=max((r for r in rows if r[0]=="业务" and r[1]==ip),key=lambda r:r[-1])
+                    ban(db,dict(c,duration=1440),ip,
+                        f"自动阻断 24h · 近5分钟 {amount/1e6:.3f} MB · 本次主要端口 {peak[2]} {peak[3]} PID {peak[4]}")
+                self.rolling.forget(ip)
         self.rx += rx
         self.window.update({key: amount for key, amount in flows.items() if amount})
         self.seconds += seconds
@@ -363,8 +368,16 @@ def ready():
 
 
 def daemon():
+    from vpsguard import ssh_info
+    ssh,_ = ssh_info()
     with contextlib.closing(database()) as db:
         with locked(db) as c:
+            c["ssh_ports"]=sorted(ssh|set(c.get("ssh_ports",[])))
+            c=dict(c,bypass=audit.exemptions(c,audit.sockets()))
+            if not db.execute("SELECT 1 FROM live WHERE id=13").fetchone():
+                # Never extend legacy proxy-only bans to unrelated services.
+                db.execute("DELETE FROM bans")
+                db.execute("INSERT INTO live VALUES(13,'v1.3')")
             fw.setup(c, db.execute("SELECT ip,until FROM bans").fetchall())
             sampler = Sampler(c)
         threading.Thread(target=notifier, daemon=True).start()
@@ -374,6 +387,7 @@ def daemon():
             deadline += INTERVAL
             time.sleep(max(0, deadline - time.monotonic()))
             with locked(db) as c:
+                c["ssh_ports"]=sorted(ssh|set(c.get("ssh_ports",[])))
                 sampler.sample(db, c)
             if time.monotonic() - deadline > INTERVAL:
                 deadline = time.monotonic()

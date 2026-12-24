@@ -16,7 +16,7 @@ import fleet as f
 nodes=f.nodes()
 assert "ci" in nodes
 assert all(f.batch(nodes,"status").values())
-assert f.remote("ci",nodes["ci"],"limits","2 10 60")
+assert f.remote("ci",nodes["ci"],"limits","10 60")
 assert f.remote("ci",nodes["ci"],"ban","192.0.2.201")
 assert "192.0.2.201" in f.remote("ci",nodes["ci"],"bans","")
 assert f.remote("ci",nodes["ci"],"unban","192.0.2.201")

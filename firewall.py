@@ -29,7 +29,11 @@ def protected(ip, networks):
         a in ipaddress.ip_network(n) for n in networks)
 
 
-def rules(interface, ports):
+def exempt(c, proto, port):
+    return port in c.get("bypass", {}).get(proto,[])
+
+
+def rules(interface, ports, bypass=None):
     if not re.fullmatch(r"[\w.:-]{1,15}", interface, re.ASCII) or interface == "lo":
         raise ValueError("网卡名称无效")
     if not ports or any(type(p) is not int or not 1 <= p <= 65535 for p in ports):
@@ -38,6 +42,10 @@ def rules(interface, ports):
     lines = [f"add table inet {TABLE}",
              f"add chain inet {TABLE} {CHAIN} {{ type filter hook prerouting priority -151; policy accept; }}"]
     prefix = f'add rule inet {TABLE} {CHAIN} iifname "{interface}"'
+    if bypass is not None:
+        for transport in ("tcp","udp"):
+            lines.append(f"add set inet {TABLE} skip_{transport} {{ type inet_service; }}")
+        lines.extend(skip_rules(bypass))
     # Independent of per-peer table capacity. Count even dropped packets here.
     for label,match in [("ssh","ct direction original tcp dport 22"),
                         ("proxy",f"ct direction original tcp dport {{ {ports} }}"),
@@ -48,8 +56,14 @@ def rules(interface, ports):
         lines.append(f"add set inet {TABLE} ban{version} {{ type {typ}; flags timeout; size {LIMIT}; }}")
         # After connection tracking, before destination NAT. A drop is deliberately
         # independent of the accounting sets, even when a set reaches capacity.
-        lines.append(f"{prefix} ct direction original tcp dport {{ {ports} }} "
-                     f"{proto} saddr @ban{version} counter drop")
+        if bypass is None:
+            lines.append(f"{prefix} ct direction original tcp dport {{ {ports} }} "
+                         f"{proto} saddr @ban{version} counter drop")
+        else:
+            for transport in ("tcp","udp"):
+                match = f"{transport} dport != @skip_{transport}"
+                lines.append(f"{prefix} ct direction original {match} "
+                             f"{proto} saddr @ban{version} counter drop")
         for direction, port in [("original", "dport"), ("reply", "sport")]:
             for l4 in ("tcp", "udp"):
                 name = f"{direction}_{l4}{version}"
@@ -58,6 +72,18 @@ def rules(interface, ports):
                 lines.append(f"{prefix} ct direction {direction} meta l4proto {l4} "
                              f"update @{name} {{ {proto} saddr . {l4} {port} counter }}")
     return "\n".join(lines) + "\n"
+
+
+def skip_rules(bypass):
+    lines=[]
+    for transport in ("tcp","udp"):
+        ports=sorted(set(bypass.get(transport,[])))
+        if any(type(p) is not int or not 1<=p<=65535 for p in ports):
+            raise ValueError("豁免端口无效")
+        lines.append(f"flush set inet {TABLE} skip_{transport}")
+        if ports:
+            lines.append(f"add element inet {TABLE} skip_{transport} {{ {', '.join(map(str,ports))} }}")
+    return lines
 
 
 def exists():
@@ -75,7 +101,7 @@ def apply(script):
 
 def setup(config, bans):
     script = (f"delete table inet {TABLE}\n" if exists() else "")
-    script += rules(config["interface"], config["ports"])
+    script += rules(config["interface"], config["ports"],config.get("bypass"))
     for ip, until in bans:
         seconds = int(until - time.time())
         if seconds > 0 and not protected(ip, config["allow"]):

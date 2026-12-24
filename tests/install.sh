@@ -26,6 +26,9 @@ sudo vpsguard disable
 sudo vpsguard enable
 sleep 12
 sudo vpsguard top
+sudo vpsguard traffic | grep -F MB
+sudo vpsguard exempt udp 5050
+sudo nft list set inet vpsguard skip_tcp | grep 45443
 sudo systemctl is-active vpsguard
 sudo vpsguard daily | grep -F GB
 sudo bash install.sh --uninstall

@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C.UTF-8 PYTHONUTF8=1
-version=v1.2.0
+version=v1.3.0
 botunit=/etc/systemd/system/vpsguard-bot.service
 botactive=0
 base="https://raw.githubusercontent.com/stillpain/vps-guard/$version"
@@ -101,7 +101,7 @@ cleanup() {
 trap cleanup EXIT
 src=$(cd -- "$(dirname -- "$0")" && pwd)
 echo "准备 VPS Guard $version"
-for f in SHA256SUMS install.sh vpsguard.py guard.py firewall.py vpsguard.service bot.py fleet.py vpsguard-bot.service; do
+for f in SHA256SUMS install.sh vpsguard.py guard.py firewall.py vpsguard.service bot.py fleet.py audit.py vpsguard-bot.service; do
     if [[ $mode == --local ]]; then
         cp -- "$src/$f" "$stage/$f"
     else
@@ -110,11 +110,11 @@ for f in SHA256SUMS install.sh vpsguard.py guard.py firewall.py vpsguard.service
 done
 (
     cd "$stage"
-    for f in install.sh vpsguard.py guard.py firewall.py vpsguard.service bot.py fleet.py vpsguard-bot.service; do
+    for f in install.sh vpsguard.py guard.py firewall.py vpsguard.service bot.py fleet.py audit.py vpsguard-bot.service; do
         hash=$(sha256sum "$f")
         grep -Fxq "$hash" SHA256SUMS || fail "$f SHA256 不匹配"
     done
-    python3 -Es -m py_compile guard.py vpsguard.py firewall.py bot.py fleet.py
+    python3 -Es -m py_compile guard.py vpsguard.py firewall.py bot.py fleet.py audit.py
 )
 touch "$stage/.owned"
 if unshare --net true 2>/dev/null; then

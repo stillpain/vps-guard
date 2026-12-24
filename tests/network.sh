@@ -53,6 +53,21 @@ for family,host,peer in [(socket.AF_INET,"192.0.2.1","192.0.2.2"),(socket.AF_INE
     assert data.totals["reply"] >= 1000
     assert data[("original","tcp",peer,1443)] >= 2048
     assert data[("reply","udp",peer,3456)] >= 1000
+    f.setup(dict(config,bypass={"tcp":[22,2222],"udp":[5000]}),[])
+    f.apply(f.entry(peer,60))
+    check(1443,False)
+    check(2222,True)
+    for port,allowed in [(5000,True),(5001,False)]:
+        with socket.socket(family,socket.SOCK_DGRAM) as udp:
+            udp.bind((host,port))
+            udp.settimeout(.4)
+            cmd=f"import socket; socket.socket({int(family)},socket.SOCK_DGRAM).sendto(b'x',('{host}',{port}))"
+            subprocess.run(["ip","netns","exec","client","python3","-c",cmd],check=True)
+            try:
+                assert udp.recv(1)==b'x' and allowed
+            except socket.timeout:
+                assert not allowed
+    f.unban(peer)
 f.clear()
 f.remove()
 assert not f.exists()

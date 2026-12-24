@@ -23,7 +23,8 @@ class GuardTest(unittest.TestCase):
         self.enter_patch(patch.object(g, "CONFIG", Path(tmp.name)/"config.json"))
         self.fw = self.enter_patch(patch.object(fw, "apply"))
         self.enter_patch(patch("builtins.print"))
-        self.c = dict(g.DEFAULT, interface="eth0", ports=[443, 8443], token="test")
+        self.c = dict(g.DEFAULT, interface="eth0", ports=[8443], token="test")
+        self.enter_patch(patch.object(g.audit,"sockets",return_value={}))
         g.save(self.c)
         self.db = g.database()
         self.addCleanup(self.db.close)
@@ -46,29 +47,40 @@ class GuardTest(unittest.TestCase):
         return self.db.execute("SELECT ip FROM bans").fetchall()
 
     def test_threshold_and_ttl(self):
-        self.minutes(2)
-        self.assertFalse(self.events())
-        self.minutes(1)
-        self.assertIn("预警", self.events()[0][0])
-        self.minutes(2)
-        self.assertEqual(self.bans(), [(A,)])
-        self.assertIn("75.00 MB", self.events()[1][0])
-        self.fw.assert_called_once_with(fw.entry(A, 3600))
-        self.minutes(5)
-        self.assertEqual(len(self.events()), 2)
-        with patch("guard.time.time", return_value=time.time()+3602), patch.object(fw,"unban"):
-            g.expire(self.db, self.c)
+        self.burst({KEY:100*MB})
         self.assertFalse(self.bans())
-        self.assertIn("到期", self.events()[-1][0])
+        self.burst({KEY:100*MB+1})
+        self.fw.assert_called_with(fw.entry(A,86400))
+        with patch("guard.time.time",return_value=time.time()+86405),patch.object(fw,"unban"):
+            g.expire(self.db,self.c)
+        self.assertFalse(self.bans())
 
-    def test_reset_low_and_missing(self):
-        for missing in [{KEY: 15*MB-1}, {}]:
-            self.minutes(4)
-            self.minutes(1, missing)
-            self.minutes(4)
-            self.assertFalse(self.bans())
-            self.minutes(1, {})
-        self.assertEqual(len(self.events()), 1)
+    def burst(self,flows):
+        with patch.object(fw,"snapshot",side_effect=[{},flows]), patch.object(g,"total",return_value=(0,0)), patch("guard.time.monotonic",return_value=0) as clock:
+            s=g.Sampler(self.c)
+            clock.return_value=10
+            s.sample(self.db,self.c)
+
+    def test_window(self):
+        w=g.audit.Window()
+        self.assertFalse(w.feed(0,{A:99*MB}))
+        self.assertFalse(w.feed(300,{A:2*MB}))
+        self.assertEqual(w.feed(310,{A:99*MB}),{A:101*MB})
+
+    def test_exempt(self):
+        self.c["allow"]=[B]
+        self.c["ports"]=[8443]
+        self.burst({("original","tcp",A,8443):200*MB,("original","tcp",A,22):200*MB,
+                    ("reply","tcp",A,443):200*MB,("original","udp",B,53):200*MB})
+        self.assertFalse(self.bans())
+        self.assertIn("豁免端口",g.audit.report(self.db,"traffic"))
+
+    def test_v2bx_detection(self):
+        mapping={("tcp",5000):{("V2bX","1")},("udp",5500):{("v2bx","2")},("tcp",2222):{("sshd","3")}}
+        by=g.audit.exemptions(self.c,mapping)
+        self.assertIn(5000,by["tcp"])
+        self.assertIn(2222,by["tcp"])
+        self.assertIn(5500,by["udp"])
 
     def test_only_selected_inbound_tcp(self):
         self.minutes(6, {("reply","tcp",A,443):500*MB, ("original","tcp",B,22):200*MB,
@@ -78,7 +90,7 @@ class GuardTest(unittest.TestCase):
         self.assertIn("回包", self.events()[0][0])
 
     def test_aggregate_ports_and_ipv6(self):
-        self.minutes(5, {("original","tcp",B,443):10*MB,("original","tcp",B,8443):5*MB})
+        self.burst({("original","tcp",B,9090):60*MB,("original","udp",B,9050):50*MB})
         self.assertEqual(self.bans(), [(B,)])
         self.assertIn("ban6", self.fw.call_args.args[0])
 
@@ -89,7 +101,7 @@ class GuardTest(unittest.TestCase):
         self.assertLess(msg.index(A),msg.index(B))
         self.assertIn("100.00 MB",msg)
         self.assertIn("22/tcp 80.00MB",msg)
-        self.assertIn(A,msg.split("【可封代理】")[1].split("【")[0])
+        self.assertIn(A,msg.split("【可封业务】")[1].split("【")[0])
         self.minutes(1,{},0)
         self.assertIn("100.00 MB",g.history(self.db))
         self.assertIn("#1",g.history(self.db,"list"))
@@ -101,11 +113,12 @@ class GuardTest(unittest.TestCase):
     def test_incident_whitelist(self):
         self.c["allow"]=[A]
         self.minutes(5,{KEY:80*MB},80*MB)
-        self.assertIn("未发现可封代理",g.history(self.db))
+        self.assertIn("未发现可封业务",g.history(self.db))
         self.assertFalse(self.bans())
 
     def test_allow_and_unblock(self):
-        self.minutes(5)
+        g.ban(self.db,self.c,A,"测试")
+        self.db.commit()
         with patch.object(fw, "unban") as clear:
             cli.changes(self.db, "allow", ["192.0.2.0/24"])
             clear.assert_called_once_with(A)
@@ -115,7 +128,8 @@ class GuardTest(unittest.TestCase):
         self.assertFalse(self.bans())
 
     def test_disable(self):
-        self.minutes(5)
+        g.ban(self.db,self.c,A,"测试")
+        self.db.commit()
         with patch.object(fw,"exists",return_value=True):
             cli.changes(self.db,"disable",[])
         self.assertIn("flush set", self.fw.call_args.args[0])
@@ -152,7 +166,7 @@ class GuardTest(unittest.TestCase):
             self.assertNotIn(b"test",url.call_args.kwargs["data"])
 
     def test_sample_windows(self):
-        values = [{KEY: i*2500000} for i in range(31)]
+        values = [{KEY: i*3500000} for i in range(31)]
         with patch.object(fw,"snapshot",side_effect=values), patch.object(g,"total",return_value=(0,0)), \
              patch("guard.time.monotonic",return_value=0) as clock:
             s = g.Sampler(self.c)
@@ -170,7 +184,7 @@ class GuardTest(unittest.TestCase):
                 clock.return_value += 30 if i == 24 else 10
                 s.sample(self.db,self.c)
         self.assertFalse(self.bans())
-        self.assertEqual(s.policy.streak[A][0],1)
+        self.assertEqual(s.rolling.total[A],18*MB)
 
     def test_host_threshold_and_cooldown(self):
         self.minutes(2,{},75*MB)

@@ -11,12 +11,14 @@ import fleet as f
 import guard as g
 
 LABEL = dict(status="📊 实时监控",daily="📈 流量统计",top="🌍 来源排行",logs="📋 近期事件",
+             traffic="今日账单",yesterday="昨日账单",iptop="累计 IP",porttop="端口流量",
+             process="应用统计",unknown="未归属",blocked="已丢弃",
              heavy="📥 异常累计来源",history="异常历史",
              bans="🚫 封禁记录",list="📃 白名单",services="⚙ 服务状态",report="🖥 系统报告",
              enable="开启防护",disable="暂停并全部解封",ban="立即封禁",unban="解封",dayban="封禁24小时",
              allow="加入白名单",unallow="移出白名单",limits="修改阈值",restart="重启服务")
 ASK = dict(ban="IP",unban="IP",dayban="IP",allow="IP 或 CIDR",unallow="IP 或 CIDR",
-           limits="单 IP Mbps、整机 Mbps、封禁分钟数，用空格分隔，例如 2 10 60")
+           limits="整机报警 Mbps、手动封禁分钟数，例如 10 60。自动封禁固定 100 MB/5分钟、24小时")
 
 
 def button(label, data):
@@ -52,11 +54,11 @@ def incoming(c, update):
 
 
 def alarm(name, msg):
-    if "【可封代理】" in msg:
+    if "【可封业务】" in msg:
         rows=[]
-        for ip in re.findall(r"^([0-9a-fA-F:.]+)  [\d.]+ MB",msg.split("【可封代理】",1)[1].split("【")[0],re.M)[:3]:
+        for ip in re.findall(r"^([0-9a-fA-F:.]+)  [\d.]+ MB",msg.split("【可封业务】",1)[1].split("【")[0],re.M)[:3]:
             if len(f"a:{name}:{ip}")<=64:
-                rows.append([button("处理代理来源 "+ip,f"a:{name}:{ip}")])
+                rows.append([button("处理业务来源 "+ip,f"a:{name}:{ip}")])
         if rows:
             return {"inline_keyboard":rows}
     m = re.search(r"来源 ([0-9a-fA-F.:]+)",msg)
@@ -174,7 +176,9 @@ class Panel:
         else:
             op,_,arg=text.lstrip("/").partition(" ")
         if op in f.READ-{"alerts"}:
-            self.show(self.selected,op)
+            if op in f.audit.COMMANDS:
+                f.validate(op,arg)
+            self.show(self.selected,op,arg)
         elif op in ASK and not arg:
             self.prompt=(op,time.monotonic()+120)
             self.say(f"{LABEL[op]} · 请输入{ASK[op]}")

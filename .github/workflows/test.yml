@@ -41,7 +41,7 @@ jobs:
           version=$(sed -n 's/^version=//p' install.sh)
           if ! gh release view "$version" >/dev/null 2>&1; then
             gh release create "$version" --target "$GITHUB_SHA" --title "VPS Guard $version" \
-              --notes "Ubuntu 22.04 / 24.04 · Telegram 私聊管理、节点切换、批量操作和日报。主控配置与安全说明见 README。" \
+              --notes "Ubuntu 22.04 / 24.04 · V2bX 和 SSH 豁免，其他外部 TCP/UDP 单 IP 滚动五分钟超过 100 MB 封禁一天。升级会更改封禁范围，详见 README。" \
               install.sh SHA256SUMS dist/*
           fi
         env:

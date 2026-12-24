@@ -96,7 +96,8 @@ def wizard():
     print(fw.call("ss", "-Hlnpt"))
     ssh, sources = ssh_info()
     print("排除 SSH 端口", sorted(ssh))
-    c["ports"] = choose_ports(ask("输入 REALITY 公网 TCP 端口，多个用逗号分隔"), ssh)
+    c["ports"] = choose_ports(ask("输入 V2bX 常驻豁免 TCP 端口，多个用逗号分隔"), ssh)
+    c["ssh_ports"]=sorted(ssh)
     print("自动识别的 SSH 白名单", sources or "无，请补填当前管理 IP")
     extra = ask("补充白名单 IP 或 CIDR，逗号分隔，回车跳过")
     c["allow"] = sorted({str(ipaddress.ip_network(n.strip())) for n in sources+extra.split(",") if n.strip()})
@@ -117,7 +118,7 @@ def status(db, top=False):
     print("\n━━ VPS Guard 流量防护中心 ━━")
     print("服务", "运行中" if service else "未运行", "| 自动防护设置", "开" if c["enabled"] else "关",
           "| Telegram", "开" if c["token"] else "未配置")
-    print("网卡", c["interface"], "| TCP", c["ports"], "| 封禁", banned)
+    print("网卡", c["interface"], "| 生效豁免", live.get("bypass","等待采样"), "| 封禁", banned)
     print(f"今日入站 {daily[0]/1e9:.3f} GB | 出站 {daily[1]/1e9:.3f} GB")
     if not fresh:
         print("等待新样本，若长时间无数据请检查 journalctl -u vpsguard")
@@ -168,9 +169,9 @@ def settings(db, telegram):
         notify_setup(c)
         keys = ["chat", "token"]
     else:
-        c["threshold"] = float(ask("单 IP 阈值 Mbps", c["threshold"]))
+        print("自动策略固定：5 分钟 >100 MB 封 24 小时")
         c["host_threshold"] = float(ask("整机阈值 Mbps", c["host_threshold"]))
-        c["duration"] = int(ask("封禁分钟数", c["duration"]))
+        c["duration"] = int(ask("手动封禁分钟数", c["duration"]))
         if not (0 < c["threshold"] <= 1e6 and 0 < c["host_threshold"] <= 1e6
                 and 1 <= c["duration"] <= 10080):
             raise ValueError("阈值必须为正数，封禁时间应为 1 至 10080 分钟")
@@ -200,6 +201,20 @@ def lifecycle(cmd):
 
 
 def cli(db, cmd, args):
+    if cmd=="exempt":
+        with g.locked(db) as c:
+            if args:
+                if len(args)!=2 or args[0] not in ("tcp","udp"):
+                    raise ValueError("用法 exempt tcp 8443,443 或 exempt udp 443")
+                ports=choose_ports(args[1],set())
+                key="ports" if args[0]=="tcp" else "udp_ports"
+                c[key]=sorted(set(c.get(key,[]))|set(ports))
+                g.save(c)
+            print("配置豁免（约 10 秒更新，实际以 status 为准）",g.audit.exemptions(c,g.audit.sockets()))
+        return
+    if cmd in g.audit.COMMANDS:
+        print(g.audit.report(db,cmd," ".join(args)))
+        return
     if cmd == "heavy":
         print(g.history(db,args[0] if args else ""))
         return
@@ -243,11 +258,11 @@ def menu(db):
  5. 手动封禁/解封  6. 管理白名单
  7. 修改阈值       8. Telegram 设置
  9. 开启/暂停防护  10. 更新程序
- 11. 卸载          0. 退出""")
+ 11. 卸载          12. 今日流量账单\n 13. 应用排行      14. IP 排行\n 15. 端口排行      0. 退出""")
         k = ask("请选择")
         if k == "0":
             return
-        cmd = {"1":"watch","2":"top","3":"daily","4":"bans","7":"thresholds",
+        cmd = {"12":"traffic","13":"process","14":"iptop","15":"porttop","1":"watch","2":"top","3":"daily","4":"bans","7":"thresholds",
                "8":"telegram","10":"update","11":"uninstall"}.get(k)
         args = []
         if k in ("5","6","9"):
@@ -289,9 +304,9 @@ def main():
     elif cmd == "preflight":
         c = g.config()
         ports, _ = ssh_info()
-        choose_ports(",".join(map(str,c["ports"])), ports)
+        choose_ports(",".join(map(str,c["ports"])), set())
         g.total(c["interface"])
-        fw.call("nft","-c","-f","-",data=fw.rules(c["interface"],c["ports"]).replace(
+        fw.call("nft","-c","-f","-",data=fw.rules(c["interface"],c["ports"],g.audit.exemptions(c,g.audit.sockets())).replace(
             "inet vpsguard", "inet vpsguard_check"))
     else:
         db = g.database()
